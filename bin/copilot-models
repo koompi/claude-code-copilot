@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# copilot-models: list GitHub Copilot models reachable from CLI
+#
+# Usage:
+#   copilot-models             # best curated set (default)
+#   copilot-models --all       # every chat model exposed by the API
+#   copilot-models --raw       # raw JSON from /models
+#   copilot-models --json      # tab/id/type JSON
+set -euo pipefail
+
+BASE="https://api.githubcopilot.com"
+TOKEN="$(gh auth token 2>/dev/null || true)"
+if [[ -z "$TOKEN" ]]; then
+  echo "error: gh auth token empty — run 'gh auth login'" >&2
+  exit 1
+fi
+
+fetch() {
+  curl -sS "$BASE/models" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Copilot-Integration-Id: vscode-chat" \
+    -H "Editor-Version: vscode/1.95.0"
+}
+
+case "${1:-}" in
+  --raw)
+    fetch | jq .
+    ;;
+  --json)
+    fetch | jq '[.data[] | select(.capabilities.type=="chat") | {id, picker: (.model_picker_enabled // false)}]'
+    ;;
+  --all)
+    fetch | jq -r '.data[] | select(.capabilities.type=="chat") | .id' | sort -u
+    ;;
+  *)
+    cat <<'EOF'
+Best Copilot models (curated — all verified working via copilot-ask):
+
+  planning / deep reasoning
+    claude-opus-4.6          Anthropic flagship (advisor, architecture, plans)
+
+  balanced coding
+    claude-sonnet-4.6        Anthropic default workhorse
+
+  openai perspective
+    gpt-5.4                  OpenAI flagship (second opinion, tough debugging)
+    gpt-5.4-mini             Fast/cheap OpenAI
+    gpt-5.3-codex            Coding specialist
+    gpt-5.2-codex            Coding specialist (backup)
+
+  fast contrarian / delegation
+    grok-code-fast-1         xAI fast reviewer
+    goldeneye-free-auto      Free pool — use for cheap delegation
+
+Usage:
+  copilot-ask -m MODEL "prompt"
+  copilot-ask -m MODEL -f path/to/file "review this"
+  cat log.txt | copilot-ask -m MODEL "diagnose"
+
+Flags: --all (every chat model) · --json · --raw
+EOF
+    ;;
+esac

@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# copilot-stats: summarize copilot-ask usage from the log
+#
+# Usage:
+#   copilot-stats              # summary (today + total)
+#   copilot-stats --tail N     # last N calls
+#   copilot-stats --raw        # raw log
+set -euo pipefail
+
+LOG="${HOME}/.claude/copilot-asks.log"
+if [[ ! -f "$LOG" ]]; then
+  echo "no log yet at $LOG" >&2
+  exit 0
+fi
+
+case "${1:-}" in
+  --raw)
+    cat "$LOG"
+    ;;
+  --tail)
+    n="${2:-20}"
+    tail -n "$n" "$LOG"
+    ;;
+  *)
+    total="$(wc -l < "$LOG" | tr -d ' ')"
+    today="$(grep -c "^\[$(date +%Y-%m-%d)" "$LOG" 2>/dev/null || echo 0)"
+    echo "copilot-ask usage"
+    echo "  total calls : $total"
+    echo "  today       : $today"
+    echo
+    echo "by model (all time):"
+    awk -F'model=' '{print $2}' "$LOG" | awk '{print $1}' | sort | uniq -c | sort -rn
+    echo
+    echo "by model (today):"
+    grep "^\[$(date +%Y-%m-%d)" "$LOG" 2>/dev/null \
+      | awk -F'model=' '{print $2}' | awk '{print $1}' \
+      | sort | uniq -c | sort -rn
+    echo
+    echo "last 5 calls:"
+    tail -n 5 "$LOG"
+    ;;
+esac

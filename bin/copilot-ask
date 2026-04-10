@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# copilot-ask: query a GitHub Copilot model from the CLI
+#
+# Usage:
+#   copilot-ask [options] "prompt"
+#   echo "context" | copilot-ask [options] "prompt"
+#
+# Options:
+#   -m, --model MODEL    Model id (default: gpt-5.4-mini)
+#   -f, --file PATH      Include file content as context
+#   -s, --system PROMPT  Override system prompt
+#   -r, --raw            Skip the default concise system prompt
+#   -t, --tokens N       Max output tokens for /responses models (default: 4096)
+#   -h, --help           Show this help
+
+set -euo pipefail
+
+DEFAULT_MODEL="gpt-5.4-mini"
+BASE="https://api.githubcopilot.com"
+LOG="${HOME}/.claude/copilot-asks.log"
+SYSTEM_PROMPT="You are a coding assistant. Be concise. Answer only what was asked."
+MAX_TOKENS=4096
+
+MODEL="$DEFAULT_MODEL"
+FILE=""
+RAW=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -m|--model)  MODEL="$2"; shift 2 ;;
+    -f|--file)   FILE="$2"; shift 2 ;;
+    -s|--system) SYSTEM_PROMPT="$2"; shift 2 ;;
+    -r|--raw)    RAW=1; shift ;;
+    -t|--tokens) MAX_TOKENS="$2"; shift 2 ;;
+    -h|--help)   sed -n '2,15p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    --)          shift; break ;;
+    -*)          echo "unknown option: $1" >&2; exit 1 ;;
+    *)           break ;;
+  esac
+done
+
+PROMPT="${1:-}"
+if [[ -z "$PROMPT" ]]; then
+  echo "error: prompt required" >&2
+  echo "usage: copilot-ask [-m model] [-f file] \"prompt\"" >&2
+  exit 1
+fi
+
+# Route to the new /responses API for models that only accept it
+case "$MODEL" in
+  gpt-5.4|gpt-5.4-mini|gpt-5.3-codex|gpt-5.2-codex|goldeneye-*)
+    USE_RESPONSES=1
+    ENDPOINT="$BASE/responses"
+    ;;
+  *)
+    USE_RESPONSES=0
+    ENDPOINT="$BASE/chat/completions"
+    ;;
+esac
+
+CONTENT=""
+if [[ -n "$FILE" ]]; then
+  if [[ ! -f "$FILE" ]]; then
+    echo "error: file not found: $FILE" >&2
+    exit 1
+  fi
+  CONTENT+="File: $FILE"$'\n```\n'
+  CONTENT+="$(cat "$FILE")"
+  CONTENT+=$'\n```\n\n'
+fi
+
+if [[ ! -t 0 ]]; then
+  STDIN_CONTENT="$(cat)"
+  if [[ -n "$STDIN_CONTENT" ]]; then
+    CONTENT+=$'Context:\n```\n'
+    CONTENT+="$STDIN_CONTENT"
+    CONTENT+=$'\n```\n\n'
+  fi
+fi
+
+CONTENT+="$PROMPT"
+
+TOKEN="$(gh auth token 2>/dev/null || true)"
+if [[ -z "$TOKEN" ]]; then
+  echo "error: gh auth token empty — run 'gh auth login'" >&2
+  exit 1
+fi
+
+if [[ $RAW -eq 1 ]]; then
+  MSG_JQ='[{role: "user", content: $user}]'
+else
+  MSG_JQ='[{role: "system", content: $sys}, {role: "user", content: $user}]'
+fi
+
+if [[ $USE_RESPONSES -eq 1 ]]; then
+  PAYLOAD="$(jq -n \
+    --arg model "$MODEL" \
+    --arg sys "$SYSTEM_PROMPT" \
+    --arg user "$CONTENT" \
+    --argjson max "$MAX_TOKENS" \
+    "{model: \$model, input: $MSG_JQ, max_output_tokens: \$max, stream: true}")"
+else
+  PAYLOAD="$(jq -n \
+    --arg model "$MODEL" \
+    --arg sys "$SYSTEM_PROMPT" \
+    --arg user "$CONTENT" \
+    "{model: \$model, messages: $MSG_JQ, stream: true}")"
+fi
+
+mkdir -p "$(dirname "$LOG")"
+printf '[%s] model=%s endpoint=%s bytes_in=%d prompt=%q\n' \
+  "$(date -Iseconds)" "$MODEL" \
+  "$([[ $USE_RESPONSES -eq 1 ]] && echo responses || echo chat)" \
+  "${#CONTENT}" "${PROMPT:0:80}" >> "$LOG"
+
+if [[ $USE_RESPONSES -eq 1 ]]; then
+  JQ_FILTER='select(.type == "response.output_text.delta") | .delta // empty'
+else
+  JQ_FILTER='.choices[0].delta.content // empty'
+fi
+
+curl -sS --no-buffer \
+  -X POST "$ENDPOINT" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Copilot-Integration-Id: vscode-chat" \
+  -H "Editor-Version: vscode/1.95.0" \
+  -d "$PAYLOAD" | while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    [[ "$line" == "data: [DONE]" ]] && break
+    [[ "$line" != data:* ]] && continue
+    payload="${line#data: }"
+    chunk="$(printf '%s' "$payload" | jq -r "$JQ_FILTER" 2>/dev/null || true)"
+    [[ -n "$chunk" ]] && printf '%s' "$chunk"
+  done
+echo
